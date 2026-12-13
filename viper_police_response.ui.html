@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Police Response Time Settings</title>
+<style>
+  :root {
+    --surface: rgba(255, 255, 255, 0.04);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.18);
+    --text: #f4f6fb;
+    --text-dim: #9aa4bf;
+    --text-muted: #687391;
+    --pink: #ff3e8a;
+    --amber: #ff9a44;
+    --cyan: #22d3ee;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 2px;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+  }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 10px;
+  }
+  .presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .preset-btn {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 6px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .preset-btn:hover { border-color: var(--cyan); background: rgba(34, 211, 238, 0.12); }
+  .preset-btn.active { border-color: var(--pink); background: rgba(255, 62, 138, 0.18); color: #fff; }
+  .cat-list { display: flex; flex-direction: column; gap: 12px; }
+  .cat-item {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    background: rgba(10, 12, 19, 0.35);
+  }
+  .cat-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  .cat-name { font-weight: 600; color: var(--text); font-size: 12.5px; }
+  .cat-controls { display: flex; align-items: center; gap: 10px; }
+  .val {
+    font-size: 11.5px;
+    font-weight: 600;
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    color: var(--amber);
+    min-width: 72px;
+    text-align: right;
+  }
+  .val.instant { color: var(--pink); }
+  .val.vanilla { color: var(--text-dim); }
+  .vanilla-lbl {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--text-dim);
+    cursor: pointer;
+    user-select: none;
+  }
+  input[type="range"] { width: 100%; accent-color: var(--pink); cursor: pointer; }
+  input[type="range"]:disabled { opacity: 0.35; cursor: not-allowed; }
+  input[type="checkbox"] { accent-color: var(--pink); width: 15px; height: 15px; cursor: pointer; }
+  input[type="text"] {
+    width: 100%;
+    max-width: 220px;
+    background: rgba(10, 12, 19, 0.85);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 7px 9px;
+    font-size: 12.5px;
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    outline: none;
+  }
+  input[type="text"]:focus { border-color: var(--pink); }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; cursor: pointer; }
+  .hint { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+  .status { font-size: 12px; color: var(--text-muted); }
+  .status.ok { color: var(--green); }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="card">
+    <div class="section-title">Presets</div>
+    <div class="presets" id="presets">
+      <button type="button" class="preset-btn" data-preset="realistic">Realistic</button>
+      <button type="button" class="preset-btn" data-preset="slow">Slow / Rural</button>
+      <button type="button" class="preset-btn" data-preset="fast">Fast / High Security</button>
+      <button type="button" class="preset-btn" data-preset="instant">Instant (0s)</button>
+      <button type="button" class="preset-btn" data-preset="vanilla">Vanilla</button>
+    </div>
+    <div class="hint" style="margin-top:8px">Pick a starting profile or customize each of the 6 crime categories independently below.</div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Response Time By Crime Category</div>
+    <div class="cat-list" id="catList"></div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Dispatch Behavior &amp; HUD</div>
+    <label class="row">
+      <div><strong>Mod Enabled</strong><div class="hint">Master toggle. Turning off immediately releases all dispatch holds.</div></div>
+      <input id="enabled" type="checkbox" checked />
+    </label>
+    <label class="row">
+      <div><strong>Show Countdown HUD</strong><div class="hint">Displays the detected crime category and remaining dispatch countdown while police are en route.</div></div>
+      <input id="hud_countdown" type="checkbox" checked />
+    </label>
+    <label class="row">
+      <div><strong>Break Hold If Cop Nearby</strong><div class="hint">Releases the dispatch hold immediately if an active patrol officer is already within 25 m.</div></div>
+      <input id="break_on_cop_sight" type="checkbox" checked />
+    </label>
+    <label class="row">
+      <div><strong>Force Immediate Dispatch On Expire</strong><div class="hint">Triggers GTA VI's immediate incident response when the countdown hits 0s instead of waiting for the next background tick.</div></div>
+      <input id="force_immediate_on_expire" type="checkbox" checked />
+    </label>
+  </div>
+
+  <div class="card">
+    <div class="section-title">In-Game Menu Hotkey</div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <div>
+        <strong>Mod Menu Key</strong>
+        <div class="hint">Assigned automatically by VIper Launcher (F5–F12) or edit in Key Bindings. Also lets you tag custom store/pawn/bank interiors in-game.</div>
+      </div>
+      <input id="menuKey" type="text" placeholder="Auto (Launcher)" />
+    </div>
+  </div>
+
+  <span id="status" class="status">Saved to <code>mods/viper_police_response.toml</code></span>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  const CATEGORIES = [
+    { key: "petty_crime",       name: "Petty Crime",                  desc: "Assault, disturbing the peace, and minor 1–2 star street offenses.",               def: 45 },
+    { key: "common_stores",     name: "Common Stores",                desc: "Convenience stores, gas stations, restaurants, and everyday retail interiors.",     def: 30 },
+    { key: "jewelry_pawn",      name: "Jewelry Stores / Pawn Shops",  desc: "High-value retail robberies (3-star interiors or tagged jewelry/pawn interiors).",  def: 20 },
+    { key: "grand_theft_auto",  name: "Grand Theft Auto",             desc: "Carjacking and vehicle theft.",                                                     def: 35 },
+    { key: "gang_spots",        name: "Gang Spots",                   desc: "Gang neighborhoods and shootouts near hostile gang members.",                       def: 75 },
+    { key: "higher_end_heists", name: "Higher-End Heists",            desc: "Banks, armored trucks, explosives, and major 4–6 star heists.",                     def: 15 },
+  ];
+
+  const PRESETS = {
+    realistic: { petty_crime: 45,  common_stores: 30, jewelry_pawn: 20, grand_theft_auto: 35, gang_spots: 75,  higher_end_heists: 15 },
+    slow:      { petty_crime: 120, common_stores: 90, jewelry_pawn: 60, grand_theft_auto: 90, gang_spots: 180, higher_end_heists: 45 },
+    fast:      { petty_crime: 15,  common_stores: 10, jewelry_pawn: 5,  grand_theft_auto: 10, gang_spots: 25,  higher_end_heists: 0  },
+    instant:   { petty_crime: 0,   common_stores: 0,  jewelry_pawn: 0,  grand_theft_auto: 0,  gang_spots: 0,   higher_end_heists: 0  },
+    vanilla:   { petty_crime: "vanilla", common_stores: "vanilla", jewelry_pawn: "vanilla", grand_theft_auto: "vanilla", gang_spots: "vanilla", higher_end_heists: "vanilla" },
+  };
+
+  let cfg = { keys: {}, mod: {} };
+
+  function buildRows() {
+    const host = $("catList");
+    host.innerHTML = "";
+    for (const c of CATEGORIES) {
+      const div = document.createElement("div");
+      div.className = "cat-item";
+      div.innerHTML = `
+        <div class="cat-head">
+          <span class="cat-name">${c.name}</span>
+          <div class="cat-controls">
+            <label class="vanilla-lbl">
+              <input type="checkbox" id="van_${c.key}" /> Vanilla
+            </label>
+            <span class="val" id="val_${c.key}"></span>
+          </div>
+        </div>
+        <input type="range" id="rng_${c.key}" min="0" max="300" step="5" value="${c.def}" />
+        <div class="hint">${c.desc}</div>
+      `;
+      host.appendChild(div);
+      $(`rng_${c.key}`).addEventListener("input", () => updateCategoryReadout(c.key));
+      $(`rng_${c.key}`).addEventListener("change", save);
+      $(`van_${c.key}`).addEventListener("change", () => {
+        updateCategoryReadout(c.key);
+        save();
+      });
+    }
+  }
+
+  function parseSetting(raw, def) {
+    if (raw === undefined || raw === null || raw === "") return { vanilla: false, secs: def };
+    const s = String(raw).trim().toLowerCase();
+    if (s === "vanilla" || s === "off" || s === "default") return { vanilla: true, secs: def };
+    const n = Number(s);
+    if (Number.isFinite(n) && n >= 0) return { vanilla: false, secs: Math.min(300, Math.round(n)) };
+    return { vanilla: false, secs: def };
+  }
+
+  function updateCategoryReadout(key) {
+    const isVan = $(`van_${key}`).checked;
+    const rng = $(`rng_${key}`);
+    const val = $(`val_${key}`);
+    rng.disabled = isVan;
+    if (isVan) {
+      val.textContent = "Vanilla";
+      val.className = "val vanilla";
+    } else {
+      const secs = Number(rng.value);
+      val.textContent = secs === 0 ? "Instant (0s)" : `${secs}s`;
+      val.className = secs === 0 ? "val instant" : "val";
+    }
+    highlightMatchingPreset();
+  }
+
+  function currentCategoryValue(key) {
+    if ($(`van_${key}`).checked) return "vanilla";
+    return Number($(`rng_${key}`).value);
+  }
+
+  function highlightMatchingPreset() {
+    for (const btn of document.querySelectorAll(".preset-btn")) {
+      const p = PRESETS[btn.dataset.preset];
+      const matches = CATEGORIES.every((c) => currentCategoryValue(c.key) === p[c.key]);
+      btn.classList.toggle("active", matches);
+    }
+  }
+
+  function applyPreset(name) {
+    const p = PRESETS[name];
+    if (!p) return;
+    for (const c of CATEGORIES) {
+      const v = p[c.key];
+      if (v === "vanilla") {
+        $(`van_${c.key}`).checked = true;
+      } else {
+        $(`van_${c.key}`).checked = false;
+        $(`rng_${c.key}`).value = String(v);
+      }
+      updateCategoryReadout(c.key);
+    }
+    save();
+  }
+
+  function parseBool(v, def) {
+    if (v === undefined || v === null || v === "") return def;
+    const s = String(v).trim().toLowerCase();
+    if (s === "true" || s === "1" || s === "yes" || s === "on") return true;
+    if (s === "false" || s === "0" || s === "no" || s === "off") return false;
+    return def;
+  }
+
+  function render(parsed) {
+    cfg = {
+      ...(parsed || {}),
+      keys: { ...((parsed && parsed.keys) || {}) },
+      mod: { ...((parsed && parsed.mod) || {}) },
+    };
+    $("menuKey").value = cfg.keys.menu ?? "";
+    $("enabled").checked = parseBool(cfg.mod.enabled, true);
+    $("hud_countdown").checked = parseBool(cfg.mod.hud_countdown, true);
+    $("break_on_cop_sight").checked = parseBool(cfg.mod.break_on_cop_sight, true);
+    $("force_immediate_on_expire").checked = parseBool(cfg.mod.force_immediate_on_expire, true);
+    for (const c of CATEGORIES) {
+      const st = parseSetting(cfg.mod[c.key], c.def);
+      $(`van_${c.key}`).checked = st.vanilla;
+      $(`rng_${c.key}`).value = String(st.secs);
+      updateCategoryReadout(c.key);
+    }
+  }
+
+  async function save() {
+    const menuKey = $("menuKey").value.trim();
+    if (menuKey) cfg.keys.menu = menuKey;
+    else delete cfg.keys.menu;
+    cfg.mod.enabled = $("enabled").checked;
+    cfg.mod.hud_countdown = $("hud_countdown").checked;
+    cfg.mod.break_on_cop_sight = $("break_on_cop_sight").checked;
+    cfg.mod.force_immediate_on_expire = $("force_immediate_on_expire").checked;
+    for (const c of CATEGORIES) {
+      cfg.mod[c.key] = currentCategoryValue(c.key);
+    }
+    if (window.viperMod && window.viperMod.saveParsed) {
+      await window.viperMod.saveParsed(cfg);
+      const st = $("status");
+      st.textContent = "Saved.";
+      st.className = "status ok";
+      setTimeout(() => {
+        st.innerHTML = "Saved to <code>mods/viper_police_response.toml</code>";
+        st.className = "status";
+      }, 1800);
+    }
+  }
+
+  buildRows();
+  for (const btn of document.querySelectorAll(".preset-btn")) {
+    btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
+  }
+  for (const id of ["enabled", "hud_countdown", "break_on_cop_sight", "force_immediate_on_expire", "menuKey"]) {
+    $(id).addEventListener("change", save);
+  }
+  render({ keys: {}, mod: {} });
+  if (window.viperMod) {
+    if (window.viperMod.getParsed) window.viperMod.getParsed().then(render);
+    if (window.viperMod.onConfig) window.viperMod.onConfig((_raw, parsed) => parsed ? render(parsed) : window.viperMod.getParsed().then(render));
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,30 @@
+# Police Response Time (`viper_police_response.dll`)
+
+Customize GTA VI police dispatch response times independently for six crime categories, requested by **Prince Sora**:
+
+1. **Petty Crime** — assault, disturbing the peace, and minor street offenses (1–2 stars).
+2. **Common Stores** — convenience stores, gas stations, restaurants, and everyday retail interiors.
+3. **Jewelry Stores / Pawn Shops** — high-value retail robberies (3-star interior crimes or any interior tagged as Jewelry / Pawn).
+4. **Grand Theft Auto** — carjacking and vehicle theft.
+5. **Gang Spots** — gang neighborhoods and shootouts around hostile gang members.
+6. **Higher-End Heists** — banks, armored trucks, explosives, and major 4–6 star crimes.
+
+## How It Works
+
+Instead of faking wanted stars, this mod drives GTA VI's real law-enforcement dispatch pipeline directly:
+
+- When a wanted incident starts, the mod classifies the active crime category and looks up your configured delay (`Vanilla`, `Instant (0s)`, or `5s`–`600s`).
+- For delayed responses (`> 0s`), the mod holds GTA VI's primary and backup dispatch spawn gates (`g_LawFlags` bits 5 & 6) and per-incident stage-3 dispatch gate while keeping your wanted stars and crime reporting active.
+- When the countdown reaches `0s` (or immediately for `Instant (0s)`), the mod releases the dispatch gates and triggers GTA VI's immediate incident response command so units deploy on cue.
+- If a crime escalates mid-countdown to a higher-priority category with a shorter delay (e.g. a Petty Crime turning into a Higher-End Heist), the deadline tightens automatically.
+- If **Break Hold If Cop Nearby** is enabled and a live patrol officer is already within 25 m, dispatch is released immediately.
+- Clearing wanted level, disabling the mod, or unloading always unconditionally releases every dispatch gate.
+
+## Configuration
+
+- **In-Game Menu:** Open the **Police Response Time** menu using the mod menu key assigned by VIper Launcher (F5–F12) to toggle presets, tune each of the 6 categories, toggle HUD countdowns, inspect live incident state, or tag the interior you are currently standing in as a **Common Store**, **Jewelry / Pawn Shop**, or **Higher-End Heist**.
+- **VIper Launcher UI:** Adjust presets, all 6 per-category response times, and behavior toggles directly in the launcher's mod settings panel (`mods/viper_police_response.toml`).
+
+## Credits
+
+- **VIper Community** & **Prince Sora**
