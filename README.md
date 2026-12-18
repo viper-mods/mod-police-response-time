@@ -14,7 +14,7 @@ Customize GTA VI police dispatch response times independently for six crime cate
 Instead of faking wanted stars, this mod drives GTA VI's real law-enforcement dispatch pipeline directly:
 
 - When a wanted incident starts, the mod classifies the active crime category and looks up your configured delay (`Vanilla`, `Instant (0s)`, or `5s`–`600s`).
-- For delayed responses (`> 0s`), the mod holds GTA VI's primary and backup dispatch spawn gates (`g_LawFlags` bits 5 & 6) and per-incident stage-3 dispatch gate while keeping your wanted stars and crime reporting active.
+- For delayed responses (`> 0s`), the mod arms 4 verified RAGE9 native police dispatch hooks (`CWantedIncident::CanSpawnNow`, `CDispatchService::SpawnNewResourcesForIncident`, `DT8_SpawnCruiserForExistingOrder`, and `Incident_TriggerDispatch`) so all 11 police dispatch services (patrol cars, foot units, helicopters, SWAT, roadblocks, boats, backup) are held synchronously from Frame 0 while keeping your wanted stars active and leaving Fire and Ambulance dispatch untouched.
 - When the countdown reaches `0s` (or immediately for `Instant (0s)`), the mod releases the dispatch gates and triggers GTA VI's immediate incident response command so units deploy on cue.
 - If a crime escalates mid-countdown to a higher-priority category with a shorter delay (e.g. a Petty Crime turning into a Higher-End Heist), the deadline tightens automatically.
 - If **Break Hold If Cop Nearby** is enabled and a live patrol officer is already within 25 m, dispatch is released immediately.
