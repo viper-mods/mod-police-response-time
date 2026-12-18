@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.3
+- Fixed the dispatch countdown not keeping time (reported by **Eygon** and **Cricket**). Each new
+  number on the countdown HUD queued behind the one still on screen, which stayed up for 2 s, so the
+  countdown on screen ran at about half speed and police arrived while it still showed time left.
+  Each number now replaces the previous one, so the HUD counts down one second per second.
+- The countdown now runs on game time (the game's own timer) instead of real time, so it pauses
+  while the game is paused and ends when the countdown shows 0, however irregularly the mod's
+  updates come in.
+
 ## v0.1.2
 - Fixed police still arriving long before the countdown ended (reported by **Eygon**). The dispatch
   hooks only stop new units from spawning; police already in the world (patrol cars, foot cops,

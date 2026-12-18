@@ -42,6 +42,54 @@ pub const MAX_DELAY_SECS: u32 = 600;
 /// How long to wait for a freshly-created wanted incident ID before giving up on instant trigger.
 pub const INSTANT_WAIT_TIMEOUT_MS: u64 = 3_000;
 
+// ---------------------------------------------------------------------------
+// Game Clock
+// ---------------------------------------------------------------------------
+
+/// The mod's clock: milliseconds of game time, built from `GET_GAME_TIMER` samples.
+///
+/// Every deadline (countdown, theft and explosion windows) is a time on this clock, and the
+/// countdown is always `deadline - now`. Nothing counts ticks: mod ticks come in irregularly
+/// (about 1 to 8 a second), so only the time that has passed is used. `GET_GAME_TIMER` stands
+/// still while the game is paused, so the countdown pauses with it. The raw timer is 32 bits; the
+/// clock adds up the differences between samples, so it never wraps, and a timer that goes back
+/// (a save loaded) adds nothing instead of a huge jump.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GameClock {
+    last_raw: Option<u32>,
+    now_ms: u64,
+}
+
+impl GameClock {
+    /// Feeds one `GET_GAME_TIMER` reading; returns the clock's time.
+    pub fn update(&mut self, raw: u32) -> u64 {
+        match self.last_raw {
+            None => {
+                // Start at the raw value (never 0, which the windows treat as "never").
+                self.now_ms = u64::from(raw).max(1);
+            }
+            Some(last) => {
+                let delta = raw.wrapping_sub(last);
+                if delta < 0x8000_0000 {
+                    self.now_ms += u64::from(delta);
+                }
+            }
+        }
+        self.last_raw = Some(raw);
+        self.now_ms
+    }
+
+    /// The time at the last reading.
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// The last raw `GET_GAME_TIMER` reading (for the log).
+    pub fn raw(&self) -> u32 {
+        self.last_raw.unwrap_or(0)
+    }
+}
+
 /// Verified GTA VI law-enforcement ped model hashes (officers, deputies, SWAT).
 pub const LEO_PED_MODELS: &[u64] = &[
     0x38F7_2C47_5916_5F35, // s_m_m_dirtycops_00
@@ -1198,6 +1246,67 @@ mod tests {
         // Manual override beats automatic signals
         cfg.manual_override = Some(CrimeCategory::GangSpots);
         assert_eq!(classify_crime(&heist_stars, &cfg), CrimeCategory::GangSpots);
+    }
+
+    #[test]
+    fn game_clock_follows_game_time_across_wrap_pause_and_reload() {
+        let mut c = GameClock::default();
+        assert_eq!(c.update(5_000), 5_000);
+        // Irregular ticks: only the time that passed counts.
+        assert_eq!(c.update(5_430), 5_430);
+        assert_eq!(c.update(7_100), 7_100);
+        // Paused: the timer stands still, so does the clock.
+        assert_eq!(c.update(7_100), 7_100);
+        assert_eq!(c.update(7_100), 7_100);
+        // A save loaded: the timer went back; nothing is added.
+        assert_eq!(c.update(1_000), 7_100);
+        assert_eq!(c.update(1_500), 7_600);
+        // 32-bit wrap.
+        let mut w = GameClock::default();
+        w.update(u32::MAX - 99);
+        assert_eq!(w.update(100), u64::from(u32::MAX - 99) + 200);
+        // A first reading of 0 still starts above 0 (0 means "never" for the windows).
+        assert_eq!(GameClock::default().update(0), 1);
+    }
+
+    #[test]
+    fn countdown_ends_on_game_time_whatever_the_tick_rhythm() {
+        // A 45 s hold sampled at irregular 120..1100 ms ticks, with a 20 s pause in it:
+        // it ends on the first tick at or after 45 s of game time, and only once.
+        let mut cfg = Config::default();
+        cfg.set_delay(CrimeCategory::PettyCrime, ResponseSetting::Seconds(45));
+        let sig = CrimeSignals { wanted_level: 2, ..Default::default() };
+        let mut ctrl = DispatchController::new();
+        let mut clock = GameClock::default();
+        let mut raw: u32 = 100_000;
+        let start = clock.update(raw);
+        ctrl.step(start, &sig, Some(7), &cfg);
+        let gaps = [120u32, 1100, 480, 260, 900, 150, 700, 330, 1000, 610];
+        let mut released = Vec::new();
+        let mut wall: u32 = 0;
+        for i in 0..400 {
+            let gap = gaps[i % gaps.len()];
+            wall += gap;
+            // Paused from 10 s to 30 s of real time: ticks keep coming, the game timer stands still.
+            if !(10_000..30_000).contains(&wall) {
+                raw += gap;
+            }
+            let now = clock.update(raw);
+            let a = ctrl.step(now, &sig, Some(7), &cfg);
+            if let Some(DispatchNotice::Dispatched { reason, .. }) = a.notice {
+                released.push((now - start, wall, reason));
+            }
+            if let Some(rem) = ctrl.remaining_secs(now) {
+                let left_ms = 45_000u64.saturating_sub(now - start);
+                assert_eq!(u64::from(rem), (left_ms + 999) / 1000);
+            }
+        }
+        assert_eq!(released.len(), 1, "{released:?}");
+        let (at, wall_at, reason) = released[0];
+        assert_eq!(reason, ReleaseReason::TimerExpired);
+        assert!((45_000..45_000 + 1_100).contains(&at), "released at {at} ms game time");
+        // The 20 s pause is not counted.
+        assert!(wall_at >= 65_000, "released at {wall_at} ms real time");
     }
 
     #[test]

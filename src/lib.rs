@@ -37,7 +37,7 @@ use viper::{Flow, Game, Mod, Result, ScriptHandle};
 
 use crate::dispatch::{
     format_hold_hud, format_phase_summary, is_known_gang_model, is_known_leo_model, Config,
-    ControllerPhase, CrimeCategory, CrimeSignals, DispatchActions, DispatchController,
+    ControllerPhase, GameClock, CrimeCategory, CrimeSignals, DispatchActions, DispatchController,
     DispatchNotice, InteriorTag, Preset, ReleaseReason, ResponseSetting,
     CMD_GET_PLAYER_WANTED_INCIDENT_ID, CMD_GET_RELATIONSHIP_BETWEEN_PEDS,
     CMD_HOLD_INCIDENT_DISPATCH_UNTIL_STAGE_3, CMD_TRIGGER_INCIDENT_IMMEDIATE_RESPONSE,
@@ -56,6 +56,12 @@ const TICK_MS: u64 = 50;
 const VEHICLE_THEFT_WINDOW_MS: u64 = 20_000;
 /// Window after a nearby explosion during which a crime counts as a Higher-End Heist.
 const EXPLOSION_WINDOW_MS: u64 = 20_000;
+/// How long one countdown hint stays up (ms). Each update replaces the one before it, so this only
+/// matters when ticks stall: a stale number goes away instead of lingering.
+const HUD_SHOW_MS: u32 = 1_500;
+/// Puts the countdown hint up again after this much real time (ms) even if the number didn't
+/// change (the game was paused, or something else took the hint box).
+const HUD_REFRESH_MS: u64 = 1_000;
 /// Distance within which an active officer breaks a dispatch hold early.
 const COP_ON_SCENE_RADIUS: f32 = 25.0;
 /// Distance to scan for hostile gang peds or armored heist vehicles.
@@ -76,6 +82,12 @@ const PAGE_OPTIONS: u32 = 2;
 struct ModState {
     cfg: Config,
     controller: DispatchController,
+    /// Game time (`GET_GAME_TIMER`): every countdown and window is measured on it.
+    clock: GameClock,
+    /// When the current hold started: (game clock ms, raw `GET_GAME_TIMER`, real time ms).
+    hold_started: Option<(u64, u32, u64)>,
+    /// Real time (ms) the countdown hint was last put up.
+    last_hud_wall_ms: u64,
     /// Last vehicle entity address the player was inside.
     last_vehicle_addr: Option<usize>,
     /// Timestamp when the player entered a new vehicle.
@@ -117,6 +129,9 @@ impl Default for ModState {
         Self {
             cfg: Config::default(),
             controller: DispatchController::new(),
+            clock: GameClock::default(),
+            hold_started: None,
+            last_hud_wall_ms: 0,
             last_vehicle_addr: None,
             last_vehicle_entered_ms: 0,
             last_explosion_ms: 0,
@@ -561,6 +576,7 @@ fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions
                     st.last_wanted_level,
                     st.last_incident_id
                 );
+                st.hold_started = Some((now_ms, st.clock.raw(), g.now_ms()));
                 st.last_hud_secs = None;
             }
             DispatchNotice::Escalated { from, to, remaining_secs } => {
@@ -578,6 +594,14 @@ fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions
                     category.label(),
                     cnt.total_blocked()
                 );
+                if let Some((game0, raw0, wall0)) = st.hold_started.take() {
+                    viper::log!(
+                        "police-response: hold lasted {} ms game time (GET_GAME_TIMER {raw0} -> {}), {} ms real time",
+                        now_ms.saturating_sub(game0),
+                        st.clock.raw(),
+                        g.now_ms().saturating_sub(wall0)
+                    );
+                }
                 if st.hud_active {
                     let _ = g.clear_help_text();
                     st.hud_active = false;
@@ -599,6 +623,7 @@ fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions
                 }
             }
             DispatchNotice::ClearHud => {
+                st.hold_started = None;
                 native_hooks::reset_counters();
                 if st.hud_active {
                     let _ = g.clear_help_text();
@@ -609,15 +634,21 @@ fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions
         }
     }
 
-    // Refresh live countdown HUD once per whole second while holding.
+    // Live countdown HUD while holding: the seconds left (deadline - now on the game clock),
+    // put up whenever the number changes. The hint box queues a new text behind the one still up,
+    // so the old one is taken down first; without that every number waited for the previous
+    // one's full display time and the countdown on screen fell further behind the real one.
     if st.cfg.hud_countdown {
         if let ControllerPhase::Holding { category, .. } = st.controller.phase() {
             if let Some(rem) = st.controller.remaining_secs(now_ms) {
-                if st.last_hud_secs != Some(rem) {
+                let wall = g.now_ms();
+                if st.last_hud_secs != Some(rem) || wall.saturating_sub(st.last_hud_wall_ms) >= HUD_REFRESH_MS {
                     let text = format_hold_hud(category, rem);
-                    if g.help_text(&text, 2_000).is_ok() {
+                    let _ = g.clear_help_text();
+                    if g.help_text(&text, HUD_SHOW_MS).is_ok() {
                         st.hud_active = true;
                         st.last_hud_secs = Some(rem);
+                        st.last_hud_wall_ms = wall;
                     }
                 }
             }
@@ -630,8 +661,8 @@ fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions
 }
 
 fn tick_dispatch(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
-    let now_ms = g.now_ms();
     let mut st = state.borrow_mut();
+    let now_ms = st.clock.update(viper::commands::game_timer(g));
     let Some((signals, incident_id)) = sample_crime_signals(g, &mut st, now_ms) else {
         return;
     };
@@ -653,8 +684,9 @@ impl ResponseMenu {
         Self { state }
     }
 
-    fn main_rows(&self, now_ms: u64) -> Vec<Row> {
+    fn main_rows(&self) -> Vec<Row> {
         let st = self.state.borrow();
+        let now_ms = st.clock.now_ms();
         let cfg = &st.cfg;
         let mut rows = Vec::with_capacity(10);
 
@@ -744,8 +776,8 @@ impl ResponseMenu {
 }
 
 impl MenuHandler for ResponseMenu {
-    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
-        Ok(Page::new(PAGE_MAIN, "Police Response Time", self.main_rows(g.now_ms())))
+    fn open(&mut self, _g: &Game<'_>) -> Result<Page> {
+        Ok(Page::new(PAGE_MAIN, "Police Response Time", self.main_rows()))
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
@@ -761,10 +793,11 @@ impl MenuHandler for ResponseMenu {
                 };
                 if let Some(act) = release_act {
                     let mut st = self.state.borrow_mut();
-                    apply_dispatch_actions(g, &mut st, &act, g.now_ms());
+                    let now_ms = st.clock.now_ms();
+                    apply_dispatch_actions(g, &mut st, &act, now_ms);
                 }
                 if let Some(p) = menu.page_mut() {
-                    p.set_rows(self.main_rows(g.now_ms()));
+                    p.set_rows(self.main_rows());
                 }
             }
             Event::Selected { page: PAGE_MAIN, row } => match row {
@@ -780,7 +813,7 @@ impl MenuHandler for ResponseMenu {
                     };
                     let _ = g.notify(&format!("Police Response preset: {}", next.label()));
                     if let Some(p) = menu.page_mut() {
-                        p.set_rows(self.main_rows(g.now_ms()));
+                        p.set_rows(self.main_rows());
                     }
                 }
                 2..=7 => {
@@ -795,7 +828,7 @@ impl MenuHandler for ResponseMenu {
                     };
                     let _ = g.notify(&format!("{}: {}", cat.label(), next_val.display_label()));
                     if let Some(p) = menu.page_mut() {
-                        p.set_rows(self.main_rows(g.now_ms()));
+                        p.set_rows(self.main_rows());
                     }
                 }
                 8 => {
@@ -916,10 +949,10 @@ impl MenuHandler for ResponseMenu {
         Ok(())
     }
 
-    fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
+    fn tick(&mut self, _g: &Game<'_>, menu: &mut Menu) {
         if let Some(p) = menu.page_mut() {
             if p.id == PAGE_MAIN {
-                p.set_rows(self.main_rows(g.now_ms()));
+                p.set_rows(self.main_rows());
             }
         }
     }
@@ -978,7 +1011,8 @@ fn register(m: &mut Mod) {
         let mut st = unload_state.borrow_mut();
         // Release any active hold and replay suppressed triggers before unhooking.
         let act = st.controller.release_all();
-        apply_dispatch_actions(g, &mut st, &act, g.now_ms());
+        let now_ms = st.clock.now_ms();
+        apply_dispatch_actions(g, &mut st, &act, now_ms);
         native_hooks::set_gate_mode(NativeGateMode::Open);
         native_hooks::uninstall();
         viper::log!("police-response-time unloaded cleanly; all dispatch hooks restored.");
