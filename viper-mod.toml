@@ -2,7 +2,7 @@
 id = "police-response-time"
 dll = "viper_police_response.dll"
 name = "Police Response Time"
-description = "Customize GTA VI police dispatch response times per crime category: Petty Crime, Common Stores, Jewelry Stores / Pawn Shops, Grand Theft Auto, Gang Spots, and Higher-End Heists. Hooks the game's real police dispatch gates and wanted incident response triggers (0s Instant to 300s+ realistic delays, or Vanilla passthrough) with Realistic, Slow, Fast, Instant, and Vanilla presets, automatic mid-chase escalation tightening, optional early response when a patrol cop is already on scene, custom interior tagging for stores/pawn shops/heists, a live dispatch countdown HUD, an in-game menu, and a VIper Launcher settings UI."
+description = "Customize GTA VI police dispatch response times per crime category: Petty Crime, Common Stores, Jewelry Stores / Pawn Shops, Grand Theft Auto, Gang Spots, and Higher-End Heists. Hooks the game's real police dispatch gates and wanted incident response triggers and holds the wanted level back during the countdown, so neither new units nor patrols already nearby respond early (0s Instant to 300s+ realistic delays, or Vanilla passthrough) with Realistic, Slow, Fast, Instant, and Vanilla presets, automatic mid-chase escalation tightening, optional early response when a patrol cop is already on scene, custom interior tagging for stores/pawn shops/heists, a live dispatch countdown HUD, an in-game menu, and a VIper Launcher settings UI."
 license = "GPL-3.0-or-later"
 abi = 2
 ui = "viper_police_response.ui.html"

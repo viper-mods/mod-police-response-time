@@ -23,7 +23,7 @@ source = "git+https://github.com/viper-community/viper?rev=a4fb9fa03e192ad88b45c
 
 [[package]]
 name = "viper-police-response-time"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "viper",
  "viper-rt",

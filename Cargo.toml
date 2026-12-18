@@ -1,7 +1,7 @@
 [package]
 name = "viper-police-response-time"
 description = "Configure GTA VI police dispatch response times independently for 6 crime categories (Petty Crime, Common Stores, Jewelry/Pawn Shops, Grand Theft Auto, Gang Spots, Higher-End Heists), with presets, live countdown HUD, and custom interior tagging."
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["VIper Community", "Prince Sora"]

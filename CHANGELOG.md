@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.2
+- Fixed police still arriving long before the countdown ended (reported by **Eygon**). The dispatch
+  hooks only stop new units from spawning; police already in the world (patrol cars, foot cops,
+  units left from an earlier chase) respond to the wanted level itself and drove straight to the
+  player during the countdown, and the first one within 25 m ended the hold early ("Officer on
+  scene"). While the countdown runs the mod now holds the wanted level back: it makes the police
+  ignore new crimes and clears the stars (which ends the police's tasks on the player), then puts
+  the level back when the countdown ends, an officer is on scene, or the mod is turned off or
+  unloaded. Dying during the countdown drops the held level.
+
 ## v0.1.1
 - Fixed police dispatch holds being completely bypassed by vanilla GTA VI `1.0.2.1` (v0.1.0's `g_LawFlags` bits 5 & 6 only gated Fire & Ambulance incidents, never police `CDispatchService`s, and the 250 ms polling loop raced synchronous `Incident_TriggerDispatch`).
 - Added 4 verified, cross-DLL-chained (`detour_or_chain`) RAGE9 native dispatch hooks (`CWantedIncident::CanSpawnNow`, `CDispatchService::SpawnNewResourcesForIncident`, `DT8_SpawnCruiserForExistingOrder`, and `Incident_TriggerDispatch`) with zero-race `Armed -> Holding -> Open` gating across all 11 police dispatch services while leaving Fire and Ambulance untouched.

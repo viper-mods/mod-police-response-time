@@ -11,14 +11,15 @@ Customize GTA VI police dispatch response times independently for six crime cate
 
 ## How It Works
 
-Instead of faking wanted stars, this mod drives GTA VI's real law-enforcement dispatch pipeline directly:
+This mod drives GTA VI's real law-enforcement dispatch pipeline directly:
 
 - When a wanted incident starts, the mod classifies the active crime category and looks up your configured delay (`Vanilla`, `Instant (0s)`, or `5s`–`600s`).
-- For delayed responses (`> 0s`), the mod arms 4 verified RAGE9 native police dispatch hooks (`CWantedIncident::CanSpawnNow`, `CDispatchService::SpawnNewResourcesForIncident`, `DT8_SpawnCruiserForExistingOrder`, and `Incident_TriggerDispatch`) so all 11 police dispatch services (patrol cars, foot units, helicopters, SWAT, roadblocks, boats, backup) are held synchronously from Frame 0 while keeping your wanted stars active and leaving Fire and Ambulance dispatch untouched.
+- For delayed responses (`> 0s`), the mod arms 4 verified RAGE9 native police dispatch hooks (`CWantedIncident::CanSpawnNow`, `CDispatchService::SpawnNewResourcesForIncident`, `DT8_SpawnCruiserForExistingOrder`, and `Incident_TriggerDispatch`) so all 11 police dispatch services (patrol cars, foot units, helicopters, SWAT, roadblocks, boats, backup) are held synchronously from Frame 0, leaving Fire and Ambulance dispatch untouched.
+- Those hooks only stop *new* units. Police already in the world (patrols, foot cops, units left from an earlier chase) respond to the wanted level itself, so while the countdown runs the mod also holds your wanted level back: the stars go away, new crimes are ignored, and police already on the street stop heading your way. When the countdown ends the wanted level comes back (at least as high as it was) and units respond.
 - When the countdown reaches `0s` (or immediately for `Instant (0s)`), the mod releases the dispatch gates and triggers GTA VI's immediate incident response command so units deploy on cue.
 - If a crime escalates mid-countdown to a higher-priority category with a shorter delay (e.g. a Petty Crime turning into a Higher-End Heist), the deadline tightens automatically.
 - If **Break Hold If Cop Nearby** is enabled and a live patrol officer is already within 25 m, dispatch is released immediately.
-- Clearing wanted level, disabling the mod, or unloading always unconditionally releases every dispatch gate.
+- Disabling the mod or unloading it always releases every dispatch gate and puts a held wanted level back. Dying during the countdown drops it.
 
 ## Configuration
 
