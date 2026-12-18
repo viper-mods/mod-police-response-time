@@ -7,18 +7,16 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-// ---------------------------------------------------------------------------
-// Verified GTA VI (1.0.2.1) Law / Dispatch / Relationship script command hashes
-// ---------------------------------------------------------------------------
+use crate::native_hooks::NativeGateMode;
 
-/// `(bool block) -> ()` — sets/clears bit 6 (`0x40`) of `g_LawFlags` (`0x14A1E8940`),
-/// gating GTA VI's primary police dispatch unit spawner (`test byte [g_LawFlags], 0x54`)
-/// without clearing wanted stars or blocking crime reporting.
-pub const CMD_SET_BLOCK_PRIMARY_DISPATCH: u64 = 0x17F3_890A_33BB_0E1C;
-
-/// `(bool block) -> ()` — sets/clears bit 5 (`0x20`) of `g_LawFlags` (`0x14A1E8940`),
-/// gating secondary/backup reinforcement dispatch spawning (`test byte [g_LawFlags], 0x2a`).
-pub const CMD_SET_BLOCK_BACKUP_DISPATCH: u64 = 0xD41C_3E86_7A5D_4652;
+// ---------------------------------------------------------------------------
+// Verified GTA VI (1.0.2.1) Law / Incident / Relationship script command hashes
+// ---------------------------------------------------------------------------
+//
+// NOTE: `g_LawFlags` (`0x14A1E8940`) bits 5 & 6 (`0xD41C_3E86_7A5D_4652` and
+// `0x17F3_890A_33BB_0E1C`) ONLY gate Fire (`CFireIncident`) and Ambulance
+// (`CInjuryIncident`), NOT police dispatch. Police dispatch gating is enforced
+// directly by the 4 native RAGE9 hooks in `crate::native_hooks`.
 
 /// `(ScriptHandle player_ped, u32 region_0, bool include_inactive) -> i32`
 /// Returns the active wanted incident ID in `CIncidentPool` (`-1` if none).
@@ -398,6 +396,21 @@ impl Config {
         self.matching_preset().map_or("Custom", Preset::label)
     }
 
+    /// Returns `true` when the mod is enabled and at least one reachable crime category
+    /// configures a non-zero dispatch delay (`Seconds(s)` where `s > 0`), meaning the
+    /// native hooks should stay `Armed` while idle to catch Frame-0 dispatch with zero race.
+    pub fn has_any_active_delay(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if let Some(manual) = self.manual_override {
+            return matches!(self.delay_for(manual), ResponseSetting::Seconds(s) if s > 0);
+        }
+        self.delays
+            .iter()
+            .any(|d| matches!(d, ResponseSetting::Seconds(s) if *s > 0))
+    }
+
     pub fn interior_tag(&self, name_hash: u64) -> Option<InteriorTag> {
         self.tagged_interiors
             .iter()
@@ -468,6 +481,9 @@ pub struct CrimeSignals {
     pub recent_explosion: bool,
     pub near_armored_vehicle: bool,
     pub nearby_leo_engaging: bool,
+    /// `true` when a native dispatch hook intercepted a live police dispatch attempt for the
+    /// local player's `CWantedIncident` (handles Frame-0 / witness dispatch before stars update).
+    pub dispatch_intercepted: bool,
 }
 
 /// Classifies an active crime into one of Prince Sora's 6 categories.
@@ -579,8 +595,11 @@ pub enum DispatchNotice {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DispatchActions {
-    /// Set primary & backup dispatch spawn gates (`true` = hold, `false` = release).
+    /// Set native police dispatch gates (`true` = hold, `false` = release).
     pub set_dispatch_blocked: Option<bool>,
+    /// Replay `Incident_TriggerDispatch(inc, true)` on active player incidents in case
+    /// our `Armed` or `Holding` hook suppressed an earlier synchronous trigger.
+    pub replay_suppressed_trigger: bool,
     /// Set/clear per-incident stage-3 hold (`(incident_id, hold)`).
     pub hold_incident: Option<(i32, bool)>,
     /// Fire immediate dispatch response on this incident ID.
@@ -618,6 +637,26 @@ impl DispatchController {
         self.gates_blocked
     }
 
+    /// Computes the exact native hook gate mode for the current controller phase & config.
+    pub fn desired_gate_mode(&self, cfg: &Config) -> NativeGateMode {
+        if !cfg.enabled {
+            return NativeGateMode::Open;
+        }
+        match self.phase {
+            ControllerPhase::Idle => {
+                if cfg.has_any_active_delay() {
+                    NativeGateMode::Armed
+                } else {
+                    NativeGateMode::Open
+                }
+            }
+            ControllerPhase::Holding { .. } => NativeGateMode::Holding,
+            ControllerPhase::VanillaPassthrough { .. }
+            | ControllerPhase::PendingInstant { .. }
+            | ControllerPhase::Dispatched { .. } => NativeGateMode::Open,
+        }
+    }
+
     pub fn remaining_secs(&self, now_ms: u64) -> Option<u32> {
         match self.phase {
             ControllerPhase::Holding {
@@ -649,6 +688,7 @@ impl DispatchController {
         if self.gates_blocked {
             self.gates_blocked = false;
             act.set_dispatch_blocked = Some(false);
+            act.replay_suppressed_trigger = true;
         }
         if let Some(id) = self.held_incident_id.take() {
             act.hold_incident = Some((id, false));
@@ -668,8 +708,9 @@ impl DispatchController {
         incident_id: Option<i32>,
         cfg: &Config,
     ) -> DispatchActions {
-        // Master toggle off or no wanted level -> always release everything cleanly.
-        if !cfg.enabled || signals.wanted_level == 0 {
+        let crime_active = signals.wanted_level > 0 || signals.dispatch_intercepted;
+        // Master toggle off or no active wanted crime -> always release everything cleanly.
+        if !cfg.enabled || !crime_active {
             return self.release_all();
         }
 
@@ -704,6 +745,7 @@ impl DispatchController {
                         } else {
                             None
                         },
+                        replay_suppressed_trigger: true,
                         hold_incident: self.held_incident_id.take().map(|h| (h, false)),
                         trigger_immediate: Some(id),
                         notice: Some(DispatchNotice::Dispatched {
@@ -839,6 +881,8 @@ impl DispatchController {
         match setting {
             ResponseSetting::Vanilla => {
                 let mut act = self.release_all();
+                // If `Armed` suppressed Frame-0 `Incident_TriggerDispatch`, replay it now.
+                act.replay_suppressed_trigger = true;
                 self.phase = ControllerPhase::VanillaPassthrough { category };
                 act.notice = None;
                 act
@@ -849,6 +893,7 @@ impl DispatchController {
                     self.gates_blocked = false;
                     act.set_dispatch_blocked = Some(false);
                 }
+                act.replay_suppressed_trigger = true;
                 if let Some(old) = self.held_incident_id.take() {
                     act.hold_incident = Some((old, false));
                 }
@@ -887,6 +932,7 @@ impl DispatchController {
                 };
                 DispatchActions {
                     set_dispatch_blocked: Some(true),
+                    replay_suppressed_trigger: false,
                     hold_incident: incident_id.map(|id| (id, true)),
                     trigger_immediate: None,
                     notice: Some(DispatchNotice::HoldingStarted {
@@ -911,6 +957,7 @@ impl DispatchController {
             self.gates_blocked = false;
             act.set_dispatch_blocked = Some(false);
         }
+        act.replay_suppressed_trigger = true;
         let unhold_id = self.held_incident_id.take().or(incident_id);
         if let Some(id) = unhold_id {
             act.hold_incident = Some((id, false));
@@ -980,12 +1027,88 @@ mod tests {
 
     #[test]
     fn verified_command_hashes_are_pinned() {
-        assert_eq!(CMD_SET_BLOCK_PRIMARY_DISPATCH, 0x17F3_890A_33BB_0E1C);
-        assert_eq!(CMD_SET_BLOCK_BACKUP_DISPATCH, 0xD41C_3E86_7A5D_4652);
         assert_eq!(CMD_GET_PLAYER_WANTED_INCIDENT_ID, 0xC608_3B9E_AAA4_6238);
         assert_eq!(CMD_HOLD_INCIDENT_DISPATCH_UNTIL_STAGE_3, 0xC2F0_F59F_0FE3_4DE2);
         assert_eq!(CMD_TRIGGER_INCIDENT_IMMEDIATE_RESPONSE, 0xD832_48EA_117A_958C);
         assert_eq!(CMD_GET_RELATIONSHIP_BETWEEN_PEDS, 0xF150_8EDE_145A_52C5);
+    }
+
+    #[test]
+    fn desired_gate_mode_arms_on_idle_holds_during_countdown_and_opens_on_release_or_vanilla() {
+        let mut cfg = Config::default(); // Realistic preset (all delays > 0)
+        let mut ctrl = DispatchController::new();
+
+        // Idle + Realistic -> Armed (zero-race Frame-0 hold!)
+        assert!(cfg.has_any_active_delay());
+        assert_eq!(ctrl.desired_gate_mode(&cfg), NativeGateMode::Armed);
+
+        // Crime starts -> Holding
+        let sig = CrimeSignals {
+            wanted_level: 1,
+            ..Default::default()
+        };
+        let a_start = ctrl.step(1_000, &sig, Some(10), &cfg);
+        assert_eq!(a_start.set_dispatch_blocked, Some(true));
+        assert!(!a_start.replay_suppressed_trigger);
+        assert_eq!(ctrl.desired_gate_mode(&cfg), NativeGateMode::Holding);
+
+        // Countdown expires -> Open + replay_suppressed_trigger
+        let a_exp = ctrl.step(50_000, &sig, Some(10), &cfg);
+        assert_eq!(a_exp.set_dispatch_blocked, Some(false));
+        assert!(a_exp.replay_suppressed_trigger);
+        assert_eq!(ctrl.desired_gate_mode(&cfg), NativeGateMode::Open);
+
+        // Wanted clears -> back to Armed
+        ctrl.step(55_000, &CrimeSignals::default(), None, &cfg);
+        assert_eq!(ctrl.desired_gate_mode(&cfg), NativeGateMode::Armed);
+
+        // Vanilla preset -> never armed
+        cfg.apply_preset(Preset::Vanilla);
+        assert!(!cfg.has_any_active_delay());
+        assert_eq!(ctrl.desired_gate_mode(&cfg), NativeGateMode::Open);
+
+        // Instant (0s) preset -> never armed
+        cfg.apply_preset(Preset::Instant);
+        assert!(!cfg.has_any_active_delay());
+        assert_eq!(ctrl.desired_gate_mode(&cfg), NativeGateMode::Open);
+
+        // Disabled -> Open even with Realistic delays
+        cfg.apply_preset(Preset::Realistic);
+        cfg.enabled = false;
+        assert!(!cfg.has_any_active_delay());
+        assert_eq!(ctrl.desired_gate_mode(&cfg), NativeGateMode::Open);
+    }
+
+    #[test]
+    fn armed_intercept_before_stars_starts_hold_and_vanilla_replays_trigger() {
+        let mut cfg = Config::default();
+        cfg.set_delay(CrimeCategory::PettyCrime, ResponseSetting::Vanilla);
+        cfg.set_delay(CrimeCategory::CommonStores, ResponseSetting::Seconds(30));
+        let mut ctrl = DispatchController::new();
+        assert_eq!(ctrl.desired_gate_mode(&cfg), NativeGateMode::Armed);
+
+        // Frame-0 hook intercepted dispatch for PettyCrime (configured Vanilla)
+        let sig_petty = CrimeSignals {
+            wanted_level: 0,
+            dispatch_intercepted: true,
+            ..Default::default()
+        };
+        let a_van = ctrl.step(1_000, &sig_petty, Some(5), &cfg);
+        assert!(a_van.replay_suppressed_trigger);
+        assert_eq!(ctrl.desired_gate_mode(&cfg), NativeGateMode::Open);
+
+        // Now fresh incident inside a Common Store (30s) intercepted before stars update
+        let mut ctrl2 = DispatchController::new();
+        let sig_store = CrimeSignals {
+            wanted_level: 0,
+            in_interior: true,
+            dispatch_intercepted: true,
+            ..Default::default()
+        };
+        let a_hold = ctrl2.step(2_000, &sig_store, Some(6), &cfg);
+        assert_eq!(a_hold.set_dispatch_blocked, Some(true));
+        assert_eq!(ctrl2.desired_gate_mode(&cfg), NativeGateMode::Holding);
+        assert_eq!(ctrl2.remaining_secs(12_000), Some(20));
     }
 
     #[test]

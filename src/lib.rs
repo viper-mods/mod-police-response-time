@@ -4,14 +4,18 @@
 //! Petty Crime, Common Stores, Jewelry Stores / Pawn Shops, Grand Theft Auto, Gang Spots,
 //! and Higher-End Heists.
 //!
-//! Drives GTA VI's real law-enforcement dispatch gates (`g_LawFlags` bits 5 & 6) and
-//! per-incident dispatch triggers via verified script commands — never faking wanted stars.
+//! Drives GTA VI's real RAGE9 police dispatch pipeline via 4 verified native hooks
+//! (`CWantedIncident::CanSpawnNow`, `CDispatchService::SpawnNewResourcesForIncident`,
+//! `DT8_SpawnCruiserForExistingOrder`, and `Incident_TriggerDispatch`) — never faking wanted stars
+//! and never blocking Fire or Ambulance dispatch.
 
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(test, allow(dead_code))]
 
 extern crate alloc;
 
 pub mod dispatch;
+pub mod native_hooks;
 
 use alloc::format;
 use alloc::rc::Rc;
@@ -28,15 +32,18 @@ use crate::dispatch::{
     ControllerPhase, CrimeCategory, CrimeSignals, DispatchActions, DispatchController,
     DispatchNotice, InteriorTag, Preset, ReleaseReason, ResponseSetting,
     CMD_GET_PLAYER_WANTED_INCIDENT_ID, CMD_GET_RELATIONSHIP_BETWEEN_PEDS,
-    CMD_HOLD_INCIDENT_DISPATCH_UNTIL_STAGE_3, CMD_SET_BLOCK_BACKUP_DISPATCH,
-    CMD_SET_BLOCK_PRIMARY_DISPATCH, CMD_TRIGGER_INCIDENT_IMMEDIATE_RESPONSE, RELATIONSHIP_HATE,
+    CMD_HOLD_INCIDENT_DISPATCH_UNTIL_STAGE_3, CMD_TRIGGER_INCIDENT_IMMEDIATE_RESPONSE,
+    RELATIONSHIP_HATE,
 };
+use crate::native_hooks::{HookStatusSummary, NativeGateMode};
 
 #[cfg(not(test))]
 viper::register!(register);
 
-/// Tick cadence for crime classification & dispatch timing (ms).
-const TICK_MS: u64 = 250;
+/// Fast tick cadence for crime classification & dispatch timing (ms).
+/// Kept at 50 ms (~3 frames) so Frame-0 `Armed` intercepts classify immediately;
+/// pool scans are skipped whenever no wanted crime is active (zero idle overhead).
+const TICK_MS: u64 = 50;
 /// Window after entering a new vehicle during which a wanted rise counts as Grand Theft Auto.
 const VEHICLE_THEFT_WINDOW_MS: u64 = 20_000;
 /// Window after a nearby explosion during which a crime counts as a Higher-End Heist.
@@ -69,6 +76,10 @@ struct ModState {
     last_explosion_ms: u64,
     /// Last active wanted incident ID observed.
     last_incident_id: Option<i32>,
+    /// Active `(incident_ptr, incident_id)` pairs across all 3 `CWantedComp` regional slots.
+    active_incidents: [(usize, i32); 3],
+    /// Installed native hook summary (for menu status & diagnostics).
+    hook_status: HookStatusSummary,
     /// Last interior name hash observed (when indoors).
     last_interior_hash: Option<u64>,
     /// Last whole-second HUD countdown shown (to avoid redundant redraws).
@@ -92,6 +103,8 @@ impl Default for ModState {
             last_vehicle_entered_ms: 0,
             last_explosion_ms: 0,
             last_incident_id: None,
+            active_incidents: [(0, -1); 3],
+            hook_status: HookStatusSummary::default(),
             last_interior_hash: None,
             last_hud_secs: None,
             hud_active: false,
@@ -105,20 +118,6 @@ impl Default for ModState {
 // ---------------------------------------------------------------------------
 // Verified GTA VI Native Command Wrappers
 // ---------------------------------------------------------------------------
-
-fn set_dispatch_gates_blocked(g: &Game<'_>, block: bool) -> bool {
-    let mut a1 = Args::new();
-    a1.bool(block);
-    // SAFETY: 0x17F3_890A_33BB_0E1C verified in 1.0.2.1 (wrapper 0x143e90930): (bool) -> ().
-    let ok1 = unsafe { g.call_by_hash(CMD_SET_BLOCK_PRIMARY_DISPATCH, &a1, 0) }.is_some();
-
-    let mut a2 = Args::new();
-    a2.bool(block);
-    // SAFETY: 0xD41C_3E86_7A5D_4652 verified in 1.0.2.1 (wrapper 0x143e90630): (bool) -> ().
-    let ok2 = unsafe { g.call_by_hash(CMD_SET_BLOCK_BACKUP_DISPATCH, &a2, 0) }.is_some();
-
-    ok1 || ok2
-}
 
 fn get_player_wanted_incident_id(g: &Game<'_>, player_handle: ScriptHandle) -> Option<i32> {
     let mut a = Args::new();
@@ -279,9 +278,19 @@ fn sample_crime_signals(g: &Game<'_>, st: &mut ModState, now_ms: u64) -> Option<
     let me = g.player().ok()?;
     let player_ent = me.entity();
     let player_addr = player_ent.address();
+    native_hooks::set_player_ped_ptr(player_addr);
     let player_pos = me.position().ok()?;
     let wanted_level = me.wanted_level().unwrap_or(0);
     st.last_wanted_level = wanted_level;
+
+    // Scan all 3 regional wanted incident slots (`0, 1, 2`) via verified `GetWantedIncidentForSlot`.
+    let active_incidents = native_hooks::get_player_wanted_incidents(player_addr);
+    st.active_incidents = active_incidents;
+    let has_active_incident = active_incidents.iter().any(|(ptr, _)| *ptr != 0);
+    if wanted_level == 0 && !has_active_incident {
+        native_hooks::clear_hook_intercepted();
+    }
+    let dispatch_intercepted = native_hooks::hook_intercepted() && has_active_incident;
 
     // Track interior presence & name hash.
     let interior_id = player_ent.interior().ok().flatten().filter(|&id| id != 0);
@@ -308,27 +317,32 @@ fn sample_crime_signals(g: &Game<'_>, st: &mut ModState, now_ms: u64) -> Option<
     let recent_explosion = st.last_explosion_ms > 0
         && now_ms.saturating_sub(st.last_explosion_ms) <= EXPLOSION_WINDOW_MS;
 
-    // Avoid scanning pools when player has no wanted level (zero idle overhead).
+    // Avoid scanning pools when player has no active wanted crime (zero idle overhead).
     let mut nearby_hostile_gang_count: u32 = 0;
     let mut nearby_leo_engaging = false;
     let mut near_armored_vehicle = false;
-    let mut incident_id = None;
+    let mut incident_id = active_incidents
+        .iter()
+        .find_map(|&(ptr, id)| if ptr != 0 && id >= 0 { Some(id) } else { None });
 
-    if wanted_level > 0 {
+    if wanted_level > 0 || dispatch_intercepted {
         let player_handle = player_ent.handle().ok();
-        if let Some(ph) = player_handle {
-            incident_id = get_player_wanted_incident_id(g, ph);
+        if incident_id.is_none() {
+            if let Some(ph) = player_handle {
+                incident_id = get_player_wanted_incident_id(g, ph);
+            }
         }
 
         if let Ok(peds) = g.nearby_peds(CRIME_SCAN_RADIUS) {
             for ped in peds {
                 let ent = ped.entity();
-                if ent.address() == player_addr || !ped.is_alive() {
+                let ped_addr = ent.address();
+                if ped_addr == player_addr || !ped.is_alive() {
                     continue;
                 }
                 let model_hash = ped.model().map(|m| m.hash()).unwrap_or(0);
                 let dist = ent.distance_to(&player_ent).unwrap_or(999.0);
-                if is_known_leo_model(model_hash) {
+                if native_hooks::is_law_enforcement_ped(ped_addr) || is_known_leo_model(model_hash) {
                     if dist <= COP_ON_SCENE_RADIUS {
                         nearby_leo_engaging = true;
                     }
@@ -371,31 +385,102 @@ fn sample_crime_signals(g: &Game<'_>, st: &mut ModState, now_ms: u64) -> Option<
         recent_explosion,
         near_armored_vehicle,
         nearby_leo_engaging,
+        dispatch_intercepted,
     };
 
     Some((signals, incident_id))
 }
 
+fn sync_native_gate(st: &ModState) {
+    let desired = st.controller.desired_gate_mode(&st.cfg);
+    if native_hooks::gate_mode() != desired {
+        native_hooks::set_gate_mode(desired);
+    }
+}
+
 fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions, now_ms: u64) {
+    // 1. Update native hook gate FIRST so release/hold takes effect immediately before any replay.
+    sync_native_gate(st);
+
+    if let Some(block) = act.set_dispatch_blocked {
+        if block {
+            // Clear bit 21 (`m_bDispatchTriggered`) on every active player wanted incident
+            // in case dispatch already fired before entering Holding.
+            let mut cleared = 0u32;
+            for &(inc_ptr, inc_id) in &st.active_incidents {
+                if inc_ptr != 0 {
+                    if native_hooks::force_incident_trigger_dispatch(inc_ptr, false) {
+                        cleared += 1;
+                    }
+                    if inc_id >= 0 {
+                        let _ = set_incident_stage3_hold(g, inc_id, true);
+                    }
+                }
+            }
+            viper::log!(
+                "police-response: native dispatch gate=HOLDING (cleared_bit21={cleared}, hooks={}/{})",
+                st.hook_status.installed_count,
+                st.hook_status.total_hooks
+            );
+        } else {
+            let cnt = native_hooks::counters();
+            viper::log!(
+                "police-response: native dispatch gate=OPEN (blocked total={}: can_spawn={}, spawn_res={}, dt8={}, trigger={})",
+                cnt.total_blocked(),
+                cnt.can_spawn_blocked,
+                cnt.spawn_res_blocked,
+                cnt.dt8_blocked,
+                cnt.trigger_blocked
+            );
+        }
+    }
+
     if let Some((id, hold)) = act.hold_incident {
         let ok = set_incident_stage3_hold(g, id, hold);
-        viper::log!("police-response: incident {id} stage3_hold={hold} ok={ok}");
+        viper::log!("police-response: incident #{id} stage3_hold={hold} ok={ok}");
     }
-    if let Some(block) = act.set_dispatch_blocked {
-        let ok = set_dispatch_gates_blocked(g, block);
-        viper::log!("police-response: dispatch_gates_blocked={block} ok={ok}");
+
+    if act.replay_suppressed_trigger {
+        // Ensure gate is Open before replaying `Incident_TriggerDispatch(inc, true)`.
+        native_hooks::set_gate_mode(NativeGateMode::Open);
+        for &(inc_ptr, inc_id) in &st.active_incidents {
+            if inc_ptr != 0 {
+                if inc_id >= 0 {
+                    let _ = set_incident_stage3_hold(g, inc_id, false);
+                }
+                let _ = native_hooks::force_incident_trigger_dispatch(inc_ptr, true);
+            }
+        }
+        // Re-sync in case we transitioned back to Idle (re-arming for the next crime).
+        sync_native_gate(st);
     }
+
     if let Some(id) = act.trigger_immediate {
-        let ok = trigger_incident_immediate_response(g, id);
-        viper::log!("police-response: trigger_immediate incident={id} ok={ok}");
+        // Trigger immediate stage-3 response across all active player incidents (or the named ID).
+        let mut fired_any = false;
+        for &(inc_ptr, inc_id) in &st.active_incidents {
+            if inc_ptr != 0 && inc_id >= 0 {
+                let _ = set_incident_stage3_hold(g, inc_id, false);
+                let _ = native_hooks::force_incident_trigger_dispatch(inc_ptr, true);
+                let ok = trigger_incident_immediate_response(g, inc_id);
+                viper::log!("police-response: trigger_immediate incident=#{inc_id} ok={ok}");
+                fired_any = true;
+            }
+        }
+        if !fired_any {
+            let ok = trigger_incident_immediate_response(g, id);
+            viper::log!("police-response: trigger_immediate incident=#{id} ok={ok}");
+        }
     }
 
     if let Some(ref notice) = act.notice {
         match notice {
             DispatchNotice::HoldingStarted { category, delay_secs } => {
                 viper::log!(
-                    "police-response: holding dispatch for {} ({delay_secs}s)",
-                    category.label()
+                    "police-response: holding dispatch for {} ({delay_secs}s, stars={}, incident={:?})",
+                    category.label(),
+                    st.last_wanted_level,
+                    st.last_incident_id
                 );
                 st.last_hud_secs = None;
             }
@@ -408,7 +493,12 @@ fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions
                 st.last_hud_secs = None;
             }
             DispatchNotice::Dispatched { category, reason } => {
-                viper::log!("police-response: dispatched [{}] ({reason:?})", category.label());
+                let cnt = native_hooks::counters();
+                viper::log!(
+                    "police-response: dispatched [{}] ({reason:?}, held_blocks={})",
+                    category.label(),
+                    cnt.total_blocked()
+                );
                 if st.hud_active {
                     let _ = g.clear_help_text();
                     st.hud_active = false;
@@ -430,6 +520,7 @@ fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions
                 }
             }
             DispatchNotice::ClearHud => {
+                native_hooks::reset_counters();
                 if st.hud_active {
                     let _ = g.clear_help_text();
                     st.hud_active = false;
@@ -513,9 +604,16 @@ impl ResponseMenu {
         );
 
         let status = format_phase_summary(st.controller.phase(), now_ms);
+        let blocked = native_hooks::counters().total_blocked();
         let inc_txt = match st.last_incident_id {
-            Some(id) => format!("Stars: {} | Incident #{id}", st.last_wanted_level),
-            None => format!("Stars: {} | No incident", st.last_wanted_level),
+            Some(id) => format!(
+                "Hooks: {}/{} | Stars: {} | Incident #{id} | Blocked: {blocked}",
+                st.hook_status.installed_count, st.hook_status.total_hooks, st.last_wanted_level
+            ),
+            None => format!(
+                "Hooks: {}/{} | Stars: {} | No incident | Blocked: {blocked}",
+                st.hook_status.installed_count, st.hook_status.total_hooks, st.last_wanted_level
+            ),
         };
         rows.push(
             Row::action("Live Status")
@@ -578,7 +676,9 @@ impl MenuHandler for ResponseMenu {
                     let mut st = self.state.borrow_mut();
                     st.cfg.enabled = on;
                     save_config(g, &st.cfg);
-                    if !on { Some(st.controller.release_all()) } else { None }
+                    let rel = if !on { Some(st.controller.release_all()) } else { None };
+                    sync_native_gate(&st);
+                    rel
                 };
                 if let Some(act) = release_act {
                     let mut st = self.state.borrow_mut();
@@ -596,6 +696,7 @@ impl MenuHandler for ResponseMenu {
                         let next = cur.next();
                         st.cfg.apply_preset(next);
                         save_config(g, &st.cfg);
+                        sync_native_gate(&st);
                         next
                     };
                     let _ = g.notify(&format!("Police Response preset: {}", next.label()));
@@ -610,6 +711,7 @@ impl MenuHandler for ResponseMenu {
                         let next = st.cfg.delay_for(cat).next_step();
                         st.cfg.set_delay(cat, next);
                         save_config(g, &st.cfg);
+                        sync_native_gate(&st);
                         next
                     };
                     let _ = g.notify(&format!("{}: {}", cat.label(), next_val.display_label()));
@@ -655,6 +757,7 @@ impl MenuHandler for ResponseMenu {
                             };
                             st.cfg.manual_override = next;
                             save_config(g, &st.cfg);
+                            sync_native_gate(&st);
                             next
                         };
                         let label = next_ov.map_or("Auto Detect", CrimeCategory::label);
@@ -719,6 +822,7 @@ impl MenuHandler for ResponseMenu {
                             st.cfg.break_on_cop_sight = true;
                             st.cfg.force_immediate_on_expire = true;
                             save_config(g, &st.cfg);
+                            sync_native_gate(&st);
                         }
                         let _ = g.notify("Police Response Time reset to Realistic defaults.");
                     }
@@ -763,11 +867,19 @@ fn register(m: &mut Mod) {
             let mut st = start_state.borrow_mut();
             load_config(g, &mut st.cfg);
             index_vehicle_catalog(g, &mut st);
+            if let Ok(me) = g.player() {
+                native_hooks::set_player_ped_ptr(me.entity().address());
+            }
+            st.hook_status = native_hooks::install();
+            sync_native_gate(&st);
             viper::log!(
-                "police-response-time v{} loaded (enabled={}, preset={}, armored_models={}, police_models={})",
+                "police-response-time v{} loaded (enabled={}, preset={}, gate={:?}, hooks={}/{}, armored_models={}, police_models={})",
                 env!("CARGO_PKG_VERSION"),
                 st.cfg.enabled,
                 st.cfg.preset_label(),
+                native_hooks::gate_mode(),
+                st.hook_status.installed_count,
+                st.hook_status.total_hooks,
                 st.armored_vehicle_models.len(),
                 st.police_vehicle_models.len()
             );
@@ -785,11 +897,12 @@ fn register(m: &mut Mod) {
     let unload_state = Rc::clone(&state);
     m.on_unload(move |g| {
         let mut st = unload_state.borrow_mut();
+        // Release any active hold and replay suppressed triggers before unhooking.
         let act = st.controller.release_all();
         apply_dispatch_actions(g, &mut st, &act, g.now_ms());
-        // Always ensure global dispatch gates are released even if controller thought it was Idle.
-        let _ = set_dispatch_gates_blocked(g, false);
-        viper::log!("police-response-time unloaded cleanly; all dispatch gates released.");
+        native_hooks::set_gate_mode(NativeGateMode::Open);
+        native_hooks::uninstall();
+        viper::log!("police-response-time unloaded cleanly; all dispatch hooks restored.");
         Ok(())
     });
 }
