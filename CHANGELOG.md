@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.4
+- Stable release of v0.1.4-beta.1 (tester-confirmed: wanted stars and police investigations stay intact alongside Open Carry / Police Response Time). No code changes from v0.1.4-beta.1.
+
+## v0.1.4-beta.1
+- **Fixed: wanted stars, search area, and active `CWantedIncident` investigations being wiped during the dispatch countdown (reported by Sean Diaz Tech).**
+  - Stopped calling `me.set_wanted_level(0)` (`WANTED_SET_LEVEL(ped, 0, 1, 1, 1)`) while holding dispatch — that call destroyed all 3 `CWantedIncident` investigation slots, wiped the minimap search area and stars right after dispatch, broke wanted-level restoration whenever another mod (such as Open Carry) had set `ignored_by_police`, and risked triggering wanted-clear side effects on active robbery loot.
+  - Wanted stars, search area, and the live `CWantedIncident` now stay 100% intact during the countdown while our 4 RAGE9 dispatch hooks block new police spawns and distant ambient patrols (`25 m–250 m`) have their pursuit tasks gently cleared every 500 ms so they don't rush the player early.
+  - When the countdown expires (or an officer enters within `25 m`), `ignored_by_police` is unconditionally cleared to `false` before opening the native dispatch gates and triggering immediate dispatch on the live `CWantedIncident`.
+
 ## v0.1.3
 - Fixed the dispatch countdown not keeping time (reported by **Eygon** and **Cricket**). Each new
   number on the countdown HUD queued behind the one still on screen, which stayed up for 2 s, so the
