@@ -7,15 +7,12 @@
 //! Drives GTA VI's real RAGE9 police dispatch pipeline via 4 verified native hooks
 //! (`CWantedIncident::CanSpawnNow`, `CDispatchService::SpawnNewResourcesForIncident`,
 //! `DT8_SpawnCruiserForExistingOrder`, and `Incident_TriggerDispatch`), never blocking Fire or
-//! Ambulance dispatch.
+//! Ambulance dispatch and **never** calling `set_wanted_level(0)` during a countdown.
 //!
-//! The hooks only stop *new* units from spawning. Police already in the world (patrol cars, foot
-//! cops, units left over from an earlier chase) respond to the wanted level directly and drove
-//! straight to the player during the countdown (measured headless: 204 m -> 24 m in 40 s, with
-//! the spawn gate holding). So while the countdown runs the mod also holds the wanted level
-//! back: it notes the level, makes the police ignore new crimes and clears the stars (which ends
-//! the police's tasks on the player), then puts the level back when the countdown ends (or an
-//! officer is on scene, the mod is turned off or unloaded).
+//! Keeping the player's wanted stars, search area, and `CWantedIncident` intact avoids closing
+//! active investigations or breaking other wanted-aware mods, while distant ambient patrol officers
+//! (`25 m–250 m`) have their pursuit tasks cleared periodically during the hold so they don't
+//! converge on the player before the dispatch timer expires.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -66,6 +63,10 @@ const HUD_REFRESH_MS: u64 = 1_000;
 const COP_ON_SCENE_RADIUS: f32 = 25.0;
 /// Distance to scan for hostile gang peds or armored heist vehicles.
 const CRIME_SCAN_RADIUS: f32 = 55.0;
+/// Outer radius (m) for clearing pursuit tasks on distant ambient cops during a hold.
+const AMBIENT_COP_HOLD_RADIUS: f32 = 250.0;
+/// How often (ms) to clear pursuit tasks on distant ambient cops while holding.
+const AMBIENT_COP_HOLD_INTERVAL_MS: u64 = 500;
 
 // Store keys (`g.store()`).
 const STORE_TAGGED_INTERIORS: &str = "tagged_interiors";
@@ -110,18 +111,12 @@ struct ModState {
     armored_vehicle_models: Vec<u64>,
     /// Catalog-derived police vehicle model hashes (used in diag & status).
     police_vehicle_models: Vec<u64>,
-    /// Last observed wanted level (including a level held back for the countdown).
+    /// Last observed wanted level.
     last_wanted_level: u32,
-    /// The wanted level held back while the countdown runs.
-    held_wanted: Option<HeldWanted>,
-}
-
-/// A wanted level the mod took off the player for the countdown, to put back when it ends.
-#[derive(Clone, Copy, Debug)]
-struct HeldWanted {
-    level: u32,
-    /// Whether the police already ignored the player's crimes before the hold (restored as found).
-    ignored_before: bool,
+    /// Whether THIS mod currently set `ignored_by_police(true)` during a dispatch hold.
+    we_set_ignored_by_police: bool,
+    /// Last game-clock timestamp (ms) when distant ambient cops' pursuit tasks were cleared.
+    last_ambient_cop_hold_ms: u64,
 }
 
 impl Default for ModState {
@@ -144,7 +139,8 @@ impl Default for ModState {
             armored_vehicle_models: Vec::new(),
             police_vehicle_models: Vec::new(),
             last_wanted_level: 0,
-            held_wanted: None,
+            we_set_ignored_by_police: false,
+            last_ambient_cop_hold_ms: 0,
         }
     }
 }
@@ -314,25 +310,7 @@ fn sample_crime_signals(g: &Game<'_>, st: &mut ModState, now_ms: u64) -> Option<
     let player_addr = player_ent.address();
     native_hooks::set_player_ped_ptr(player_addr);
     let player_pos = me.position().ok()?;
-    let live_wanted = me.wanted_level().unwrap_or(0);
-    if let Some(held) = st.held_wanted.as_mut() {
-        if me.death_state().map_or(false, |d| d.is_dead()) {
-            // Died (or got killed) during the countdown: the crime ends here, as it would have
-            // with the stars showing. Nothing is put back.
-            let ignored_before = held.ignored_before;
-            st.held_wanted = None;
-            let _ = me.set_ignored_by_police(ignored_before);
-            viper::log!("police-response: player died during the countdown; held wanted level dropped");
-        } else if live_wanted > 0 {
-            // Something raised the level anyway (a script, another mod): fold it in and keep the
-            // stars down until the countdown ends.
-            held.level = held.level.max(live_wanted);
-            let _ = me.set_wanted_level(0);
-        }
-    }
-    let wanted_level = st
-        .held_wanted
-        .map_or(live_wanted, |h| h.level.max(live_wanted));
+    let wanted_level = me.wanted_level().unwrap_or(0);
     st.last_wanted_level = wanted_level;
 
     // Scan all 3 regional wanted incident slots (`0, 1, 2`) via verified `GetWantedIncidentForSlot`.
@@ -450,39 +428,43 @@ fn sync_native_gate(st: &ModState) {
     }
 }
 
-/// Takes the player's wanted level off for the countdown: notes it, makes the police ignore new
-/// crimes, and clears the stars (which also ends the police's tasks on the player, so patrols
-/// already in the world stop driving to them).
-fn hold_wanted_level(g: &Game<'_>, st: &mut ModState) {
-    if st.held_wanted.is_some() {
+/// Clears pursuit tasks on distant ambient law-enforcement peds (`25 m < dist <= 250 m`) while
+/// holding dispatch, keeping the player's wanted stars, search area, and `CWantedIncident` intact.
+fn pause_distant_ambient_cops(g: &Game<'_>, st: &mut ModState, now_ms: u64) {
+    if now_ms.saturating_sub(st.last_ambient_cop_hold_ms) < AMBIENT_COP_HOLD_INTERVAL_MS {
         return;
     }
-    let level = st.last_wanted_level;
-    if level == 0 {
-        return;
-    }
+    st.last_ambient_cop_hold_ms = now_ms;
     let Ok(me) = g.player() else { return };
-    let ignored_before = me.ignored_by_police().unwrap_or(false);
-    let ignore_ok = me.set_ignored_by_police(true).is_ok();
-    let clear_ok = me.set_wanted_level(0).is_ok();
-    st.held_wanted = Some(HeldWanted { level, ignored_before });
-    viper::log!(
-        "police-response: holding wanted level {level} for the countdown (ignore_crimes={ignore_ok}, cleared={clear_ok})"
-    );
+    let player_ent = me.entity();
+    let player_addr = player_ent.address();
+    let Ok(peds) = g.nearby_peds(AMBIENT_COP_HOLD_RADIUS) else { return };
+    for ped in peds {
+        let ent = ped.entity();
+        let ped_addr = ent.address();
+        if ped_addr == player_addr || !ped.is_alive() {
+            continue;
+        }
+        let model_hash = ped.model().map(|m| m.hash()).unwrap_or(0);
+        if !(native_hooks::is_law_enforcement_ped(ped_addr) || is_known_leo_model(model_hash)) {
+            continue;
+        }
+        let dist = ent.distance_to(&player_ent).unwrap_or(0.0);
+        if dist > COP_ON_SCENE_RADIUS {
+            let _ = ped.clear_tasks();
+        }
+    }
 }
 
-/// Puts a held wanted level back (the countdown ended, an officer is on scene, or the mod was
-/// turned off or unloaded) and refreshes the player's incident list for the release steps.
-fn restore_wanted_level(g: &Game<'_>, st: &mut ModState) {
-    let Some(held) = st.held_wanted else { return };
-    // No player right now (loading): keep it and retry on the next tick.
-    let Ok(me) = g.player() else { return };
-    st.held_wanted = None;
-    // Un-ignore first: raising the level has no effect while the police ignore the player.
-    let _ = me.set_ignored_by_police(held.ignored_before);
-    let set_ok = me.set_wanted_level(held.level).is_ok();
-    viper::log!("police-response: wanted level {} restored (set={set_ok})", held.level);
-    st.active_incidents = native_hooks::get_player_wanted_incidents(me.entity().address());
+/// Releases `ignored_by_police` whenever this mod set it during a hold.
+fn release_police_ignore(g: &Game<'_>, st: &mut ModState) {
+    if !st.we_set_ignored_by_police {
+        return;
+    }
+    if let Ok(me) = g.player() {
+        let _ = me.set_ignored_by_police(false);
+    }
+    st.we_set_ignored_by_police = false;
 }
 
 fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions, now_ms: u64) {
@@ -490,14 +472,14 @@ fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions
     sync_native_gate(st);
 
     if act.set_dispatch_blocked == Some(false) || !st.controller.gates_blocked() {
-        // Released (or never holding): the gate is open now, so the restored level dispatches.
-        restore_wanted_level(g, st);
+        // Released (or not holding): ensure police are not left ignoring the player before dispatch fires.
+        release_police_ignore(g, st);
     }
 
     if let Some(block) = act.set_dispatch_blocked {
         if block {
             // Clear bit 21 (`m_bDispatchTriggered`) on every active player wanted incident
-            // in case dispatch already fired before entering Holding.
+            // in case dispatch already fired before entering Holding — NEVER call set_wanted_level(0).
             let mut cleared = 0u32;
             for &(inc_ptr, inc_id) in &st.active_incidents {
                 if inc_ptr != 0 {
@@ -509,13 +491,17 @@ fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions
                     }
                 }
             }
+            if let Ok(me) = g.player() {
+                if me.set_ignored_by_police(true).is_ok() {
+                    st.we_set_ignored_by_police = true;
+                }
+            }
             viper::log!(
-                "police-response: native dispatch gate=HOLDING (cleared_bit21={cleared}, hooks={}/{})",
+                "police-response: native dispatch gate=HOLDING (stars={}, cleared_bit21={cleared}, hooks={}/{})",
+                st.last_wanted_level,
                 st.hook_status.installed_count,
                 st.hook_status.total_hooks
             );
-            hold_wanted_level(g, st);
-            st.active_incidents = [(0, -1); 3];
         } else {
             let cnt = native_hooks::counters();
             viper::log!(
@@ -527,6 +513,10 @@ fn apply_dispatch_actions(g: &Game<'_>, st: &mut ModState, act: &DispatchActions
                 cnt.trigger_blocked
             );
         }
+    }
+
+    if matches!(st.controller.phase(), ControllerPhase::Holding { .. }) {
+        pause_distant_ambient_cops(g, st, now_ms);
     }
 
     if let Some((id, hold)) = act.hold_incident {
